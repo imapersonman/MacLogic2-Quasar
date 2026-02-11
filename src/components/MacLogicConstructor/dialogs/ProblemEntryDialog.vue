@@ -21,7 +21,6 @@
       </q-card-actions>
     </q-card>
   </q-dialog>
-
 </template>
 
 <script setup lang="ts">
@@ -45,7 +44,7 @@ const { inputParser, startPressed } = props
 const startButton = ref(null)
 const dialog = ref(null)
 
-const keyup_event_listener = (event) => {
+const keyup_event_listener = (event: KeyboardEvent) => {
   event.stopPropagation()
   if (event.code === 'Enter' && startButton.value !== null)
     // @ts-ignore
