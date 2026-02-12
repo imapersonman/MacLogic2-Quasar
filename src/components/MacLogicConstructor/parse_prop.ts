@@ -1,4 +1,4 @@
-import Parsimmon from 'coastline/node_modules/@types/parsimmon'
+import Parsimmon from 'parsimmon'
 import { mk_map } from 'coastline/src/map/RecursiveMap'
 import { Ast } from 'coastline/src/lambda_pi/ast'
 import { defined } from 'coastline/src/utilities'

@@ -17,7 +17,7 @@
     "@types/immutable": "^3.8.7",
     "@types/jest": "^27.0.2",
     "@types/lodash": "^4.14.176",
-    "coastline": "file:../coastline",
+    "coastline": "github:imapersonman/coastline",
     "core-js": "^3.6.5",
     "immutable": "^4.0.0",
     "parsimmon": "^1.18.0",

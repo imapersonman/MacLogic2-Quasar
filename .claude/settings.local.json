@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(curl:*)",
+      "Bash(lsof:*)",
+      "Bash(pkill:*)",
+      "Bash(xargs kill:*)",
+      "Bash(ps:*)",
+      "Bash(NODE_OPTIONS=--openssl-legacy-provider npx quasar build:*)",
+      "Bash(rsync:*)",
+      "Bash(NODE_OPTIONS=--openssl-legacy-provider npx quasar dev:*)"
+    ]
+  }
+}

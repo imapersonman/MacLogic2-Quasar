@@ -137,6 +137,29 @@
       </div>
     </div>
 
+    <!-- Invalid Subproblem Dialog -->
+    <q-dialog v-model="showInvalidDialog" persistent>
+      <q-card style="min-width: 350px">
+        <q-card-section class="row items-center">
+          <q-icon name="warning" color="negative" size="md" class="q-mr-sm" />
+          <span class="text-h6">Invalid Subproblem</span>
+        </q-card-section>
+
+        <q-card-section>
+          <p>The current subproblem is <strong>not valid</strong>. There is no proof because the conclusion does not follow from the premises.</p>
+        </q-card-section>
+
+        <q-card-section v-if="validityResult?.counterModel">
+          <div class="text-subtitle2 q-mb-sm">Countermodel:</div>
+          <CountermodelDisplay :data="validityResult.counterModel" />
+        </q-card-section>
+
+        <q-card-actions align="right">
+          <q-btn flat label="Dismiss" color="primary" v-close-popup />
+        </q-card-actions>
+      </q-card>
+    </q-dialog>
+
     <q-header elevated class="bg-primary text-white" height-hint="98">
       <q-toolbar>
         <q-btn dense flat round icon="menu" @click="toggleLeftDrawer" data-cy="leftMenu" />
@@ -160,8 +183,6 @@
         :initial_directory="root_directory"
         :problem_selected="problem_selected"
         :sequent_entered="start"
-        :clear_selection="custom_problem_pressed"
-        :show_custom_problem_dialog="show_custom_problem_dialog"
       />
       <!-- <q-list separator class="q-pa-md">
         <q-item class="row" v-for="(problem, index) in problems" :key="index" clickable bordered separator v-ripple>
@@ -182,7 +203,7 @@
               :key="index"
               v-model="selected_tactic"
               :label="tactic_to_display(id)"
-              @keyup.enter="run_tactic(id)"
+              @keyup.enter="can_run_tactic && run_tactic(id)"
               :val="id"
               :data-cy="`${id}Tactic`"
             />
@@ -205,6 +226,21 @@
               :assumptions="current_problem_display.assumptions ?? []"
               :conclusion="current_problem_display.conclusion ?? ''"
             />
+            <!-- Validity indicator -->
+            <div v-if="state.mode === 'EnterTactic'" class="q-mt-sm">
+              <q-chip v-if="validityChecking" color="grey" text-color="white" icon="hourglass_empty" size="sm">
+                Checking...
+              </q-chip>
+              <q-chip v-else-if="validityResult?.valid === true" color="positive" text-color="white" icon="check_circle" size="sm">
+                Valid
+              </q-chip>
+              <q-chip v-else-if="validityResult?.valid === false" color="negative" text-color="white" icon="cancel" size="sm">
+                Invalid
+              </q-chip>
+              <q-chip v-else-if="validityResult?.valid === null" color="warning" text-color="white" icon="help" size="sm">
+                possibly invalid
+              </q-chip>
+            </div>
             <div class="text-h5" v-else-if="state.mode === 'EnterProblem'">
               Select a Problem using the Menu on the Left
             </div>
@@ -250,11 +286,12 @@
       </q-toolbar>
     </q-footer>
 
+
   </q-layout>
 </template>
 
 <script setup lang="ts">
-import { Ref, ref, computed, watchEffect, onMounted, onUnmounted, onErrorCaptured } from 'vue'
+import { Ref, ref, computed, watchEffect, watch, onMounted, onUnmounted, onErrorCaptured } from 'vue'
 
 import CurrentProblemDisplay from 'src/components/MacLogicConstructor/panels/CurrentProblemDisplay.vue'
 import DerivationDisplay from 'src/components/MacLogicConstructor/panels/DerivationDisplay.vue'
@@ -288,6 +325,9 @@ import { QBtn } from 'quasar';
 import QuantifierShiftSubstitutionDialog from '../components/MacLogicConstructor/dialogs/QuantifierShiftSubstitutionDialog.vue';
 import AlphabeticVarianceSubstitutionDialog from 'src/components/MacLogicConstructor/dialogs/AlphabeticVarianceSubstitutionDialog.vue';
 import { display_maclogic_state } from 'src/components/MacLogicConstructor/construction_interaction'
+import { checkValidity } from 'src/components/MacLogicConstructor/prover/tpg-wrapper';
+import { sequentToTpgInput, sequentHasQuantifiers } from 'src/components/MacLogicConstructor/prover/ast-to-tpg';
+import CountermodelDisplay from 'src/components/MacLogicConstructor/dialogs/CountermodelDisplay.vue';
 
 const { tactic_to_display, ast_to_display, sequent_to_display, current_problem_to_display } = new MacLogicIIDisplay()
 // const { tactic_to_display, ast_to_display, sequent_to_display, current_problem_to_display } = new LambdaPiDisplay()
@@ -300,6 +340,13 @@ const unifying_assumption_instance_to_display = (pattern: Ast, unifier: Substitu
 }
 
 const runTacticButton: Ref<HTMLElement | null> = ref(null)
+
+// Validity checker state
+import type { ValidityResult } from 'src/components/MacLogicConstructor/prover/types';
+const validityChecking = ref(false)
+const validityResult = ref<ValidityResult | null>(null)
+const showInvalidDialog = ref(false)
+let validityCheckGeneration = 0  // Counter to ignore stale results
 
 const keyup_event_listener = (event) => {
   if (event.code === 'Enter' && runTacticButton.value !== null && can_run_tactic.value && !defined(state.value.request))
@@ -362,7 +409,12 @@ const restart_problem = () => {
 
 const can_undo = computed(() => state.value.can_undo)
 const can_redo = computed(() => state.value.can_redo)
-const can_run_tactic = computed(() => selected_tactic.value !== '' && state.value.mode === 'EnterTactic')
+const can_run_tactic = computed(() =>
+  selected_tactic.value !== '' &&
+  state.value.mode === 'EnterTactic' &&
+  !validityChecking.value &&  // Disable while checking
+  validityResult.value?.valid !== false  // Disable if definitely invalid
+)
 
 const start = (s: Sequent) => {
   ic.value.restart()
@@ -429,18 +481,8 @@ const start_with_text = (as: string, c: string) => {
 const problem_selected = (description: ProblemDescription) => {
   ic.value.restart()
   start_with_text(description.assumptions, description.conclusion)
-  /* Uncomment the code in this function to enable hidden Tactics. */
-  // if (description.allowed_tactics.length === 0) {
-    visible_tactics.value = tactic_options
-  // } else {
-  //   visible_tactics.value = []
-  //   for (const tactic_row of tactic_options) {
-  //     if (is_string(tactic_row) || !defined(tactic_row)) continue
-  //     const visible_row = tactic_row.filter((possible_id) => description.allowed_tactics.some((t) => t === possible_id))
-  //     if (!is_empty(visible_row))
-  //       visible_tactics.value.push(visible_row)
-  //   }
-  // }
+  // Visible tactics are now set automatically by the watch on current_problem
+  // based on whether the problem contains quantifiers
 }
 
 type TacticRow = TacticId[] | string | undefined
@@ -448,6 +490,44 @@ type TacticRow = TacticId[] | string | undefined
 const selected_tactic: Ref<TacticId | ''> = ref('')
 const visible_tactics: Ref<TacticRow[]> = ref([])
 const tactic_display = computed(() => tactic_to_display(selected_tactic.value))
+
+// Propositional-only tactic options (no quantifiers)
+const propositional_tactic_options: TacticRow[] = [
+  'Rules of Inference',
+  ['impi', 'impe'],
+  ['andi', 'ande', 'df'],
+  ['noti', 'note', 'dn'],
+  ['oril', 'orir', 'ore'],
+  undefined,
+  'Sequents and Theorems',
+  ['lemma'],
+  ['ds', 'mt', 'dn+'],
+  ['lem', 'efq'],
+  ['com_and', 'com_or', 'com_bic'],
+  ['pmi1', 'pmi2'],
+  ['dem1', 'dem2'],
+  ['dem3', 'dem4'],
+  ['dem5', 'dem6'],
+  ['dem7', 'dem8'],
+  ['imp1', 'imp2'],
+  ['neg_imp1', 'neg_imp2'],
+  ['dist1', 'dist2'],
+  ['dist3', 'dist4'],
+  ['sdn_and1', 'sdn_and2'],
+  ['sdn_and3', 'sdn_and4'],
+  ['sdn_and5', 'sdn_and6'],
+  ['sdn_or1', 'sdn_or2'],
+  ['sdn_or3', 'sdn_or4'],
+  ['sdn_or5', 'sdn_or6'],
+  ['sdn_con1', 'sdn_con2'],
+  ['sdn_con3', 'sdn_con4'],
+  ['sdn_con5', 'sdn_con6'],
+  ['sdn_bic1', 'sdn_bic2'],
+  ['sdn_bic3', 'sdn_bic4'],
+  ['sdn_bic5', 'sdn_bic6'],
+]
+
+// Full tactic options (including quantifier rules)
 const tactic_options: TacticRow[] = [
   'Rules of Inference',
   ['impi', 'impe'],
@@ -506,26 +586,63 @@ const constant_name_ml_reason = (name: string): string => ({
     'existsi': '∃I',
     'foralle': '∀E',
     'foralli': '∀I',
-    'efq': 'EFQ',
-    'lem': 'LEM',
-    'mt': 'MT',
+    'efq': 'EFQ: ⋏ ⊢ A',
+    'lem': 'LEM: ⊢ A ∨ ~A',
+    'mt': 'MT: A → B, ~B ⊢ ~A',
+    'ds': 'DS: A ∨ B, ~A ⊢ B',
+    'dn+': 'DN+: A ⊢ ~~A',
     'lemma': 'Lemma',
-    'qs1': 'QS 1',
-    'qs2': 'QS 2',
-    'qs3': 'QS 3',
-    'qs4': 'QS 4',
-    'avu': '∀ AV',
-    'ave': '∃ AV',
-    'pmi1': 'PMI 1',
-    'pmi2': 'PMI 2',
-    'dem1': 'DeM 1',
-    'dem2': 'DeM 2',
-    'dem3': 'DeM 3',
-    'dem4': 'DeM 4',
-    'dem5': 'DeM 5',
-    'dem6': 'DeM 6',
-    'dem7': 'DeM 7',
-    'dem8': 'DeM 8'
+    'qs1': 'QS: (∀x)~φx ⊢ ~(∃x)φx',
+    'qs2': 'QS: ~(∃x)φx ⊢ (∀x)~φx',
+    'qs3': 'QS: (∃x)~φx ⊢ ~(∀x)φx',
+    'qs4': 'QS: ~(∀x)φx ⊢ (∃x)~φx',
+    'avu': 'AV: (∀x)φ ⊢ (∀y)φ[y/x]',
+    'ave': 'AV: (∃x)φ ⊢ (∃y)φ[y/x]',
+    'com_and': 'Com: A & B ⊢ B & A',
+    'com_or': 'Com: A ∨ B ⊢ B ∨ A',
+    'com_bic': 'Com: A ↔ B ⊢ B ↔ A',
+    'pmi1': 'PMI: A ⊢ B → A',
+    'pmi2': 'PMI: ~A ⊢ A → B',
+    'dem1': 'DeM: ~(A & B) ⊢ ~A ∨ ~B',
+    'dem2': 'DeM: ~A ∨ ~B ⊢ ~(A & B)',
+    'dem3': 'DeM: ~(A ∨ B) ⊢ ~A & ~B',
+    'dem4': 'DeM: ~A & ~B ⊢ ~(A ∨ B)',
+    'dem5': 'DeM: ~(~A ∨ ~B) ⊢ A & B',
+    'dem6': 'DeM: A & B ⊢ ~(~A ∨ ~B)',
+    'dem7': 'DeM: ~(~A & ~B) ⊢ A ∨ B',
+    'dem8': 'DeM: A ∨ B ⊢ ~(~A & ~B)',
+    'imp1': 'Imp: A → B ⊢ ~A ∨ B',
+    'imp2': 'Imp: ~A ∨ B ⊢ A → B',
+    'neg_imp1': 'Neg-Imp: ~(A → B) ⊢ A & ~B',
+    'neg_imp2': 'Neg-Imp: A & ~B ⊢ ~(A → B)',
+    'dist1': 'Dist: A & (B ∨ C) ⊢ (A & B) ∨ (A & C)',
+    'dist2': 'Dist: (A & B) ∨ (A & C) ⊢ A & (B ∨ C)',
+    'dist3': 'Dist: A ∨ (B & C) ⊢ (A ∨ B) & (A ∨ C)',
+    'dist4': 'Dist: (A ∨ B) & (A ∨ C) ⊢ A ∨ (B & C)',
+    'sdn_and1': 'SDN: ~~A & B ⊢ A & B',
+    'sdn_and2': 'SDN: A & B ⊢ ~~A & B',
+    'sdn_and3': 'SDN: ~~A & ~~B ⊢ A & B',
+    'sdn_and4': 'SDN: A & B ⊢ ~~A & ~~B',
+    'sdn_and5': 'SDN: A & ~~B ⊢ A & B',
+    'sdn_and6': 'SDN: A & B ⊢ A & ~~B',
+    'sdn_or1': 'SDN: ~~A ∨ B ⊢ A ∨ B',
+    'sdn_or2': 'SDN: A ∨ B ⊢ ~~A ∨ B',
+    'sdn_or3': 'SDN: ~~A ∨ ~~B ⊢ A ∨ B',
+    'sdn_or4': 'SDN: A ∨ B ⊢ ~~A ∨ ~~B',
+    'sdn_or5': 'SDN: A ∨ ~~B ⊢ A ∨ B',
+    'sdn_or6': 'SDN: A ∨ B ⊢ A ∨ ~~B',
+    'sdn_con1': 'SDN: ~~A → B ⊢ A → B',
+    'sdn_con2': 'SDN: A → B ⊢ ~~A → B',
+    'sdn_con3': 'SDN: ~~A → ~~B ⊢ A → B',
+    'sdn_con4': 'SDN: A → B ⊢ ~~A → ~~B',
+    'sdn_con5': 'SDN: A → ~~B ⊢ A → B',
+    'sdn_con6': 'SDN: A → B ⊢ A → ~~B',
+    'sdn_bic1': 'SDN: ~~A ↔ B ⊢ A ↔ B',
+    'sdn_bic2': 'SDN: A ↔ B ⊢ ~~A ↔ B',
+    'sdn_bic3': 'SDN: ~~A ↔ ~~B ⊢ A ↔ B',
+    'sdn_bic4': 'SDN: A ↔ B ⊢ ~~A ↔ ~~B',
+    'sdn_bic5': 'SDN: A ↔ ~~B ⊢ A ↔ B',
+    'sdn_bic6': 'SDN: A ↔ B ⊢ A ↔ ~~B'
 }[name] ?? name)
 
 const splitter_model = ref(50)
@@ -546,6 +663,51 @@ const current_problem_display = computed(() => defined(current_problem.value) ? 
   assumptions: [],
   conclusion: ''
 })
+
+// Keep dialog in sync with validity result - close if result is no longer invalid
+watch(validityResult, (newResult) => {
+  if (newResult?.valid !== false) {
+    showInvalidDialog.value = false
+  }
+})
+
+// Automatically check validity when current problem changes
+watch(current_problem, async (newProblem) => {
+  // Increment generation to invalidate any pending results
+  const thisGeneration = ++validityCheckGeneration
+  showInvalidDialog.value = false
+  if (newProblem && newProblem.sequent) {
+    // Update visible tactics based on whether problem has quantifiers
+    const hasQuants = sequentHasQuantifiers(newProblem.sequent)
+    visible_tactics.value = hasQuants ? tactic_options : propositional_tactic_options
+
+    validityChecking.value = true
+    validityResult.value = null
+    try {
+      const tpgInput = sequentToTpgInput(newProblem.sequent)
+      const result = await checkValidity(tpgInput)
+      // Only apply result if this is still the current generation
+      if (thisGeneration === validityCheckGeneration) {
+        validityResult.value = result
+        // Show invalid dialog only if definitely invalid (not timeout/unknown)
+        if (result && result.valid === false && !result.error) {
+          showInvalidDialog.value = true
+        }
+      }
+    } catch (error) {
+      console.error('Error checking validity:', error)
+      if (thisGeneration === validityCheckGeneration) {
+        validityResult.value = null
+      }
+    } finally {
+      if (thisGeneration === validityCheckGeneration) {
+        validityChecking.value = false
+      }
+    }
+  } else {
+    validityResult.value = null
+  }
+}, { immediate: true })
 
 let expanded_derivation_ids: Ref<number[]> = ref([])
 const derivation_tree = computed(() => {
